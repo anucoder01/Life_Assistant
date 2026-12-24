@@ -78,7 +78,20 @@
   .sources-list{flex:1;overflow-y:auto;padding:8px 12px;}
   .source-item{display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:6px;font-size:12px;color:var(--muted);margin-bottom:2px;}
   .source-item .dot{width:6px;height:6px;border-radius:50%;background:var(--success);flex-shrink:0;}
-  .sidebar-footer{padding:12px;border-top:1px solid var(--border);}
+  .sidebar-footer{padding:12px;border-top:1px solid var(--border);display:flex;gap:6px;flex-wrap:wrap;}
+  .mini-action{border:1px solid var(--border);background:var(--surface2);color:var(--muted);font:11px var(--sans);padding:5px 8px;border-radius:5px;cursor:pointer;}
+  .mini-action:hover{color:var(--accent);border-color:var(--accent);}
+  .danger-text:hover{color:var(--danger);border-color:var(--danger);}
+  .compact-list{flex:none;max-height:130px;min-height:20px;}
+  .calendar-panel{display:none;position:fixed;z-index:80;inset:8vh 12vw;background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:20px;box-shadow:0 20px 80px #000b;overflow:auto;}
+  .calendar-panel.open{display:block}.calendar-head{display:flex;align-items:center;gap:12px;margin-bottom:16px}.calendar-head strong{flex:1;text-align:center}
+  .calendar-grid{display:grid;grid-template-columns:repeat(7,minmax(32px,1fr));gap:5px}.calendar-cell{min-height:62px;border:1px solid var(--border);border-radius:6px;padding:5px;font-size:11px;color:var(--muted);cursor:pointer}.calendar-cell:hover,.calendar-cell.selected{border-color:var(--accent)}.calendar-cell.today{background:rgba(79,158,255,.12)}.calendar-cell.empty{border-color:transparent}.calendar-dot{color:var(--success);font-size:16px}.calendar-events{padding-top:15px}.calendar-event{padding:9px;border-bottom:1px solid var(--border);font-size:13px}
+  @media(max-width:760px){.calendar-panel{inset:5vh 3vw}}
+  .source-item{gap:5px;}
+  .source-item .item-label{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+  .source-item .item-action{border:0;background:transparent;color:var(--muted);cursor:pointer;padding:2px 4px;}
+  .source-item .item-action:hover{color:var(--danger);}
+  @media(max-width:760px){body{height:auto;min-height:100vh;overflow:auto}#app{height:auto;min-height:100vh;flex-direction:column;overflow:visible}.sidebar{width:100%;height:auto;max-height:42vh}.main{height:58vh;min-height:420px}.messages{padding:14px}.preview-panel{width:min(92vw,520px)!important}}
   .logout-btn{width:100%;background:transparent;border:1px solid var(--border);color:var(--muted);padding:9px;border-radius:6px;font-family:var(--sans);font-size:13px;cursor:pointer;transition:all 0.2s;}
   .logout-btn:hover{border-color:var(--danger);color:var(--danger);}
 
@@ -418,6 +431,7 @@
         <textarea id="message-input" placeholder="Ask anything about your notes, schedule, or tasks..." rows="1" onkeydown="handleKey(event)" oninput="autoResize(this)"></textarea>
         <button class="send-btn" id="send-btn" onclick="sendMessage()">↑</button>
       </div>
+      <label style="display:inline-flex;align-items:center;gap:6px;margin-top:10px;color:var(--muted);font-size:11px"><input type="checkbox" id="save-memory-toggle" checked> Save this chat to long-term memory</label>
       <div class="input-hints">
         <span class="hint-chip" onclick="useHint(this)">📅 What's on my schedule today?</span>
         <span class="hint-chip" onclick="useHint(this)">📚 Summarize my PDF notes</span>
@@ -426,6 +440,11 @@
       </div>
   </div>
 
+  <div id="calendar-panel" class="calendar-panel" aria-hidden="true">
+    <div class="calendar-head"><button class="mini-action" onclick="shiftCalendar(-1)">&lt;</button><strong id="calendar-title"></strong><button class="mini-action" onclick="shiftCalendar(1)">&gt;</button><button class="mini-action" onclick="toggleCalendar(false)">Close</button></div>
+    <div class="calendar-grid" id="calendar-grid"></div>
+    <div class="calendar-events" id="calendar-events"></div>
+  </div>
   <!-- PREVIEW PANEL -->
   <div class="preview-panel" id="preview-panel">
     <div class="resize-handle" id="preview-resize-handle"></div>
@@ -460,8 +479,23 @@
 <div class="toast" id="toast"></div>
 
 <script>
-const API_BASE = "http://127.0.0.1:8000";
+const API_BASE = window.location.protocol === 'file:' ? 'http://127.0.0.1:8000' : window.location.origin;
+const _nativeFetch = window.fetch.bind(window);
+window.fetch = (input, init = {}) => {
+  const url = typeof input === 'string' ? input : input.url;
+  const headers = new Headers(init.headers || (input instanceof Request ? input.headers : undefined));
+  const token = sessionStorage.getItem('la_token');
+  const user = sessionStorage.getItem('la_user');
+  if (token && user && url.startsWith(API_BASE) && !url.includes('/auth/')) { headers.set('Authorization', `Bearer ${token}`); headers.set('X-Username', user); }
+  return _nativeFetch(input, { ...init, headers }).then(response => {
+    if (response.status === 401 && token && !url.includes('/auth/')) logout();
+    return response;
+  });
+};
 let currentUser = null;
+let currentConversationId = null;
+let calendarMonth = new Date();
+let selectedCalendarDate = null;
 let conversationHistory = [];
 let isStreaming = false;
 let authStream = null;    // webcam stream for auth
@@ -472,10 +506,12 @@ let regInterval = null;
 // ── Session restore ───────────────────────────────────────
 window.addEventListener('DOMContentLoaded', async () => {
   const saved = sessionStorage.getItem('la_user');
-  if (saved) {
+  const token = sessionStorage.getItem('la_token');
+  if (saved && token) {
     currentUser = saved;
     showApp(saved);
     loadSources();
+    loadConversations(); loadTasks();
     checkAPI();
     const savedMsgs = sessionStorage.getItem('la_messages');
     if (savedMsgs) {
@@ -562,6 +598,7 @@ async function startFaceScan() {
     if (firstResponse.ok) {
       const data = await firstResponse.json();
       authenticated = true;
+      sessionStorage.setItem('la_token', data.token);
       progressFill.style.width = '100%';
       progressFill.style.background = 'var(--success)';
       progressLabel.textContent = `✓ Recognized as ${data.username}`;
@@ -570,7 +607,7 @@ async function startFaceScan() {
       btn.textContent = '✓ Authenticated';
       btn.className = 'auth-btn success';
       stopCamera(authStream);
-      setTimeout(() => enterApp(data.username), 600);
+      setTimeout(() => enterApp(data.username, data.token), 600);
       return;
     }
   } catch(e) {
@@ -602,6 +639,7 @@ async function startFaceScan() {
       if (response.ok) {
         const data = await response.json();
         authenticated = true;
+        sessionStorage.setItem('la_token', data.token);
         clearInterval(scanInterval);
         progressFill.style.width = '100%';
         progressFill.style.background = 'var(--success)';
@@ -611,7 +649,7 @@ async function startFaceScan() {
         btn.textContent = '✓ Authenticated';
         btn.className = 'auth-btn success';
         stopCamera(authStream);
-        setTimeout(() => enterApp(data.username), 600);
+        setTimeout(() => enterApp(data.username, data.token), 600);
 
       } else if (framesCaptured >= TOTAL_FRAMES) {
         clearInterval(scanInterval);
@@ -721,26 +759,32 @@ async function startRegistration() {
   }
 }
 
-function bypassAuth() {
-  const u = prompt("Enter username (dev mode):");
-  if (u && u.trim()) {
-    stopCamera(authStream);
-    enterApp(u.trim().toLowerCase());
-  }
+async function bypassAuth() {
+  const u = prompt("Enter username (development mode):");
+  if (!u?.trim()) return;
+  try {
+    const r = await _nativeFetch(`${API_BASE}/auth/dev-session`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:u.trim()})});
+    const data = await r.json(); if (!r.ok) throw new Error(data.detail || 'Development login disabled');
+    stopCamera(authStream); enterApp(data.username, data.token);
+  } catch(e) { showToast(e.message,'error'); }
 }
 
 // ── App ───────────────────────────────────────────────────
-function enterApp(username) {
+function enterApp(username, token = sessionStorage.getItem('la_token')) {
   // Guard — if already in app with same user, don't re-initialize
   if (currentUser === username && document.getElementById('app').style.display !== 'none') return;
 
   sessionStorage.removeItem('la_messages');
   sessionStorage.removeItem('la_history');
   conversationHistory = [];
+  currentConversationId = null;
   currentUser = username;
   sessionStorage.setItem('la_user', username);
+  if (token) sessionStorage.setItem('la_token', token);
   showApp(username);
   loadSources();
+  loadConversations();
+  loadTasks();
   checkAPI();
   addWelcomeMessage(username);
   saveMessages();
@@ -758,6 +802,7 @@ function addWelcomeMessage(username) {
 }
 
 function logout() {
+  _nativeFetch(`${API_BASE}/auth/logout`, {method:'POST',headers:{'Authorization':`Bearer ${sessionStorage.getItem('la_token')||''}`}}).catch(()=>{});
   currentUser = null;
   conversationHistory = [];
   sessionStorage.clear();
@@ -810,6 +855,8 @@ async function sendMessage() {
       body: JSON.stringify({
         username: currentUser,
         message,
+        conversation_id: currentConversationId,
+        save_to_memory: document.getElementById('save-memory-toggle').checked,
         conversation_history: conversationHistory.slice(-10)
       })
     });
@@ -851,6 +898,7 @@ async function sendMessage() {
             badge.textContent = event.intent || 'general';
             badge.className = 'intent-badge' + (event.intent !== 'general' ? ' active' : '');
           } else if (event.type === 'done') {
+            if (event.conversation_id) currentConversationId = event.conversation_id;
             textEl.innerHTML = formatText(fullText);
             conversationHistory.push({ role: 'assistant', content: fullText });
             saveMessages();
@@ -890,9 +938,10 @@ function createStreamingBubble() {
 }
 
 function formatText(text) {
-  return text
+  return escapeHtml(String(text))
     .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
-    .replace(/`(.*?)`/g, '<code>$1</code>');
+    .replace(/`(.*?)`/g, '<code>$1</code>')
+    .replace(/\n/g, '<br>');
 }
 
 function scrollToBottom() {
@@ -954,17 +1003,66 @@ async function uploadFile(event) {
 async function loadSources() {
   if (!currentUser) return;
   try {
-    const r = await fetch(`${API_BASE}/sources/${currentUser}`);
-    if (r.ok) {
-      const data = await r.json();
-      const list = document.getElementById('sources-list');
-      list.innerHTML = data.sources.length
-        ? data.sources.map(s =>
-            `<div class="source-item" style="cursor:pointer;" onclick="showFilePreview('${s}', [])"><div class="dot"></div>
-             <span title="${s}">${s.length>28?s.substring(0,25)+'...':s}</span></div>`).join('')
-        : `<div style="padding:10px;font-size:12px;color:var(--muted);text-align:center">No files ingested yet</div>`;
-    }
-  } catch(e) {}
+    const r = await fetch(`${API_BASE}/sources/${encodeURIComponent(currentUser)}`);
+    if (!r.ok) throw new Error('Could not load sources');
+    const data = await r.json();
+    const list = document.getElementById('sources-list');
+    list.replaceChildren();
+    if (!data.sources.length) { list.textContent = 'No files ingested yet'; return; }
+    data.sources.forEach(name => {
+      const row = document.createElement('div'); row.className = 'source-item';
+      const dot = document.createElement('div'); dot.className = 'dot';
+      const label = document.createElement('span'); label.className = 'item-label'; label.textContent = name; label.title = name;
+      label.onclick = () => showFilePreview(name, []);
+      const reindex = document.createElement('button'); reindex.className = 'item-action'; reindex.title = 'Re-index'; reindex.textContent = '?';
+      reindex.onclick = async () => { const fd = new FormData(); fd.append('username',currentUser); const f = await fetch(`${API_BASE}/files/${encodeURIComponent(currentUser)}/${encodeURIComponent(name)}`); if (!f.ok) return showToast('File unavailable','error'); fd.append('file',await f.blob(),name); const rr=await fetch(`${API_BASE}/ingest`,{method:'POST',body:fd}); if(rr.ok){showToast('Document re-indexed','success');loadSources()}else showToast('Re-index failed','error'); };
+      const remove = document.createElement('button'); remove.className = 'item-action'; remove.title = 'Delete document'; remove.textContent = '?';
+      remove.onclick = async () => { if (!confirm(`Delete ${name} and its indexed chunks?`)) return; const rr=await fetch(`${API_BASE}/sources/${encodeURIComponent(currentUser)}/${encodeURIComponent(name)}`,{method:'DELETE'}); if(rr.ok){closePreview();loadSources();showToast('Document deleted','success')}else showToast('Delete failed','error'); };
+      row.append(dot,label,reindex,remove); list.appendChild(row);
+    });
+  } catch(e) { showToast(e.message,'error'); }
+}
+
+function newConversation() {
+  currentConversationId = null; conversationHistory = [];
+  document.getElementById('messages').replaceChildren();
+  addWelcomeMessage(currentUser); saveMessages();
+}
+
+async function loadConversations() {
+  if (!currentUser) return;
+  const r=await fetch(`${API_BASE}/conversations/${encodeURIComponent(currentUser)}`); if(!r.ok)return;
+  const data=await r.json(), list=document.getElementById('conversation-list'); list.replaceChildren();
+  data.conversations.forEach(c=>{const row=document.createElement('div');row.className='source-item';const label=document.createElement('span');label.className='item-label';label.textContent=c.title;label.onclick=()=>openConversation(c.id);const del=document.createElement('button');del.className='item-action';del.textContent='?';del.onclick=async()=>{if(confirm('Delete this conversation?')){await fetch(`${API_BASE}/conversations/${encodeURIComponent(currentUser)}/${c.id}`,{method:'DELETE'});loadConversations()}};row.append(label,del);list.appendChild(row)});
+}
+
+async function openConversation(id) {
+  const r=await fetch(`${API_BASE}/conversations/${encodeURIComponent(currentUser)}/${id}`); if(!r.ok)return;
+  const data=await r.json(); currentConversationId=id; conversationHistory=[]; const box=document.getElementById('messages');box.replaceChildren();
+  data.messages.forEach(m=>{addMessage('user',m.query);addMessage('ai',m.response);conversationHistory.push({role:'user',content:m.query},{role:'assistant',content:m.response})});
+}
+
+async function loadTasks() {
+  if(!currentUser)return;const r=await fetch(`${API_BASE}/tasks/${encodeURIComponent(currentUser)}`);if(!r.ok)return;
+  const data=await r.json(),list=document.getElementById('task-list');list.replaceChildren();
+  data.tasks.forEach(t=>{const row=document.createElement('div');row.className='source-item';const cb=document.createElement('input');cb.type='checkbox';cb.checked=!!t.completed;cb.onchange=async()=>{await fetch(`${API_BASE}/tasks/${currentUser}/${t.id}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({completed:cb.checked})});loadTasks()};const title=document.createElement('span');title.className='item-label';title.textContent=t.title;title.style.textDecoration=t.completed?'line-through':'';const del=document.createElement('button');del.className='item-action';del.textContent='?';del.onclick=async()=>{await fetch(`${API_BASE}/tasks/${currentUser}/${t.id}`,{method:'DELETE'});loadTasks()};row.append(cb,title,del);list.appendChild(row)});
+}
+
+async function addTask() { const title=prompt('Task name');if(!title?.trim())return;const due_date=prompt('Due date (optional, YYYY-MM-DD)','')||'';const priority=prompt('Priority: low, medium, high','medium')||'medium';await fetch(`${API_BASE}/tasks/${currentUser}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:title.trim(),due_date,priority})});loadTasks(); }
+
+async function manageMemory() { const r=await fetch(`${API_BASE}/memory/${currentUser}?limit=100`);if(!r.ok)return;const {memories}=await r.json();if(!memories.length)return showToast('No saved memories','');const choices=memories.map(m=>`${m.pinned?'PIN ':''}${m.id}: ${m.query}`).join('\n');const id=Number(prompt(`Memory ID to edit or delete (enter ID), or Cancel to close:\n${choices}`));if(!id)return;const m=memories.find(x=>x.id===id);if(!m)return;if(confirm(`Delete memory ${id}? Choose Cancel to pin/unpin it or edit.`)){await fetch(`${API_BASE}/memory/${currentUser}/${id}`,{method:'DELETE'});showToast('Memory deleted','success');return;}if(confirm(`${m.pinned?'Unpin':'Pin'} this memory? Choose Cancel to edit.`)){await fetch(`${API_BASE}/memory/${currentUser}/${id}/pin`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({pinned:!m.pinned})});showToast(m.pinned?'Memory unpinned':'Memory pinned','success');return;}const query=prompt('Edit question',m.query);if(query===null)return;const response=prompt('Edit saved answer',m.response);if(response===null)return;await fetch(`${API_BASE}/memory/${currentUser}/${id}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({query,response})});loadConversations();showToast('Memory updated','success'); }
+
+async function exportData() { const r=await fetch(`${API_BASE}/export/${currentUser}`);if(!r.ok)return showToast('Export failed','error');const blob=new Blob([JSON.stringify(await r.json(),null,2)],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=`${currentUser}-lifeassistant-export.json`;a.click();URL.revokeObjectURL(a.href); }
+
+async function clearAccountData() { if(!confirm('Permanently delete your documents, tasks, conversations, and memories?'))return;const r=await fetch(`${API_BASE}/account/${currentUser}`,{method:'DELETE'});if(r.ok){newConversation();loadSources();loadTasks();loadConversations();showToast('Account data cleared','success')} }
+
+function toggleCalendar(force) { const panel=document.getElementById('calendar-panel');const open=force===undefined?!panel.classList.contains('open'):force;panel.classList.toggle('open',open);panel.setAttribute('aria-hidden',String(!open));if(open)renderCalendar(); }
+function shiftCalendar(delta) { calendarMonth.setMonth(calendarMonth.getMonth()+delta);renderCalendar(); }
+async function renderCalendar() {
+  const year=calendarMonth.getFullYear(),month=calendarMonth.getMonth();document.getElementById('calendar-title').textContent=calendarMonth.toLocaleDateString([],{month:'long',year:'numeric'});
+  const r=await fetch(`${API_BASE}/calendar/${encodeURIComponent(currentUser)}`);if(!r.ok)return;const {events}=await r.json();const first=new Date(year,month,1),offset=(first.getDay()+6)%7,days=new Date(year,month+1,0).getDate();const grid=document.getElementById('calendar-grid');grid.replaceChildren();['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].forEach(d=>{const h=document.createElement('div');h.textContent=d;h.style.textAlign='center';grid.appendChild(h)});for(let i=0;i<offset;i++){const e=document.createElement('div');e.className='calendar-cell empty';grid.appendChild(e)}
+  for(let d=1;d<=days;d++){const date=`${year}-${String(month+1).padStart(2,'0')}-${String(d).padStart(2,'0')}`;const dayEvents=events.filter(e=>e.date===date);const cell=document.createElement('div');cell.className='calendar-cell'+(date===new Date().toISOString().slice(0,10)?' today':'')+(date===selectedCalendarDate?' selected':'');cell.textContent=String(d);if(dayEvents.length){const dot=document.createElement('span');dot.className='calendar-dot';dot.textContent=` ? ${dayEvents.length}`;cell.appendChild(dot)}cell.onclick=()=>{selectedCalendarDate=date;renderCalendar()};grid.appendChild(cell)}
+  const day=events.filter(e=>e.date===selectedCalendarDate);const list=document.getElementById('calendar-events');list.replaceChildren();const heading=document.createElement('h3');heading.textContent=selectedCalendarDate||'Choose a date';list.appendChild(heading);day.forEach(e=>{const row=document.createElement('div');row.className='calendar-event';row.textContent=`${e.kind==='task'?'Task':'Event'} ? ${e.title}${e.completed?' (completed)':''}`;list.appendChild(row)});
 }
 
 async function checkAPI() {
