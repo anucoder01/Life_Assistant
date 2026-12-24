@@ -4,15 +4,18 @@ import sys
 import os
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from fastapi import FastAPI, UploadFile, File, HTTPException, Form
+from fastapi import FastAPI, UploadFile, File, HTTPException, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, FileResponse
-from pydantic import BaseModel
-from typing import List
+from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
+from pydantic import BaseModel, Field
+from typing import List, Optional
 import shutil
 import uuid
 import traceback
 import json
+import re
+import secrets
+import time
 
 from config import UPLOADS_DIR
 from embeddings.vector_store import VectorStore
@@ -26,21 +29,35 @@ from ingest.schedule_loader import load_schedule
 
 app = FastAPI(title="Life Assistant API", version="3.1.0")
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+_allowed_origins = [o.strip() for o in os.getenv("LIFEASSISTANT_ALLOWED_ORIGINS", "http://127.0.0.1:8000,http://localhost:8000,http://127.0.0.1:5500,http://localhost:5500").split(",") if o.strip()]
+app.add_middleware(CORSMiddleware, allow_origins=_allowed_origins, allow_credentials=True, allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["Content-Type", "Authorization", "X-Username"])
+MAX_UPLOAD_BYTES = int(os.getenv("LIFEASSISTANT_MAX_UPLOAD_BYTES", str(25 * 1024 * 1024)))
+ALLOW_DEV_BYPASS = os.getenv("LIFEASSISTANT_ALLOW_DEV_BYPASS", "0").lower() in {"1", "true", "yes"}
+_sessions = {}
+SESSION_SECONDS = 8 * 60 * 60
+ALLOWED_EXTENSIONS = {"pdf", "txt", "md", "json", "docx", "csv", "ics"}
 
 memory_store = MemoryStore()
 llm = LLMGenerator()
+
+@app.middleware("http")
+async def require_session(request: Request, call_next):
+    if request.method == "OPTIONS" or request.url.path in {"/health", "/"} or request.url.path.startswith("/auth/"):
+        return await call_next(request)
+    token = request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+    username = request.headers.get("X-Username", "").strip().lower()
+    session = _sessions.get(token)
+    if not session or session["expires"] < time.time() or session["username"] != username:
+        return JSONResponse(status_code=401, content={"detail": "Session expired or invalid. Please authenticate again."})
+    return await call_next(request)
 _vector_stores = {}
 
 
 def normalize(username: str) -> str:
-    return username.strip().lower()
+    username = username.strip().lower()
+    if not re.fullmatch(r"[a-z0-9_-]{1,40}", username):
+        raise HTTPException(status_code=400, detail="Username must contain only letters, numbers, underscores, or hyphens.")
+    return username
 
 
 def get_vector_store(username: str) -> VectorStore:
@@ -70,7 +87,22 @@ async def startup_event():
 class ChatRequest(BaseModel):
     username: str
     message: str
-    conversation_history: List[dict] = []
+    conversation_id: Optional[str] = None
+    save_to_memory: bool = True
+    conversation_history: List[dict] = Field(default_factory=list)
+
+class TaskRequest(BaseModel):
+    title: str
+    due_date: str = ""
+    priority: str = "medium"
+    completed: bool = False
+
+class MemoryRequest(BaseModel):
+    query: str
+    response: str
+
+class PinRequest(BaseModel):
+    pinned: bool
 
 class SourceChunk(BaseModel):
     filename: str
@@ -83,7 +115,7 @@ class ChatResponse(BaseModel):
     sources: List[str]
     source_chunks: List[SourceChunk] = []
     intent: str
-    interaction_id: int
+    interaction_id: Optional[int] = None
 
 class FaceAuthRequest(BaseModel):
     image_base64: str
@@ -107,7 +139,9 @@ async def verify_face(request: FaceAuthRequest):
         print(f"   Auth took: {elapsed}ms")
 
         if username:
-            return {"status": "authenticated", "username": username, "latency_ms": elapsed}
+            token = secrets.token_urlsafe(32)
+            _sessions[token] = {"username": normalize(username), "expires": time.time() + SESSION_SECONDS}
+            return {"status": "authenticated", "username": normalize(username), "token": token, "expires_in": SESSION_SECONDS, "latency_ms": elapsed}
         raise HTTPException(status_code=401, detail="Face not recognized.")
     except HTTPException:
         raise
@@ -115,6 +149,22 @@ async def verify_face(request: FaceAuthRequest):
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
 
+
+@app.post("/auth/dev-session")
+async def create_dev_session(request: Request):
+    if not ALLOW_DEV_BYPASS:
+        raise HTTPException(status_code=403, detail="Development username login is disabled.")
+    payload = await request.json()
+    username = normalize(str(payload.get("username", "")))
+    token = secrets.token_urlsafe(32)
+    _sessions[token] = {"username": username, "expires": time.time() + SESSION_SECONDS}
+    return {"username": username, "token": token, "expires_in": SESSION_SECONDS}
+
+@app.post("/auth/logout")
+async def logout_session(request: Request):
+    token = request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+    _sessions.pop(token, None)
+    return {"status": "success"}
 
 @app.post("/auth/register-browser")
 async def register_face_browser(request: FaceRegisterRequest):
@@ -172,35 +222,56 @@ async def get_uploaded_file(username: str, filename: str):
 @app.post("/ingest")
 async def ingest_file(username: str = Form(...), file: UploadFile = File(...)):
     username = normalize(username)
+    filename = os.path.basename(file.filename or "").strip()
+    suffix = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    if not filename or suffix not in ALLOWED_EXTENSIONS:
+        raise HTTPException(status_code=400, detail=f"Supported file types: {', '.join(sorted(ALLOWED_EXTENSIONS))}")
+    content = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail=f"File exceeds the {MAX_UPLOAD_BYTES // (1024*1024)} MB upload limit.")
     user_dir = UPLOADS_DIR / username
     user_dir.mkdir(parents=True, exist_ok=True)
-    file_path = user_dir / file.filename
-
-    with open(file_path, "wb") as f:
-        shutil.copyfileobj(file.file, f)
-
-    suffix = file.filename.lower().split(".")[-1]
+    file_path = user_dir / filename
     try:
-        if suffix == "pdf":
-            documents = load_pdf(str(file_path), username)
-        elif suffix in ["txt", "md"]:
-            documents = load_note(str(file_path), username)
-        elif suffix == "json":
-            documents = load_schedule(str(file_path), username)
+        file_path.write_bytes(content)
+        if suffix == "pdf": documents = load_pdf(str(file_path), username)
+        elif suffix in {"txt", "md"}: documents = load_note(str(file_path), username)
+        elif suffix == "json": documents = load_schedule(str(file_path), username)
+        elif suffix == "docx":
+            from docx import Document
+            documents = _text_documents("\n".join(p.text for p in Document(str(file_path)).paragraphs), filename, username, "docx")
+        elif suffix == "csv":
+            import csv
+            with file_path.open(encoding="utf-8-sig", newline="") as handle: text = "\n".join(", ".join(row) for row in csv.reader(handle))
+            documents = _text_documents(text, filename, username, "csv")
         else:
-            raise HTTPException(status_code=400, detail=f"Unsupported: {suffix}")
-
+            from icalendar import Calendar
+            calendar = Calendar.from_ical(content)
+            lines = [f"{e.get('summary', 'Event')} | {e.get('dtstart')} | {e.get('dtend', '')} | {e.get('description', '')}" for e in calendar.walk("VEVENT")]
+            documents = _text_documents("\n".join(lines), filename, username, "calendar")
         vs = get_vector_store(username)
+        vs.delete_source(filename)
         count = vs.add_documents(documents)
-        return {"status": "success", "filename": file.filename, "chunks_ingested": count}
-    except HTTPException:
-        raise
+        return {"status": "success", "filename": filename, "chunks_ingested": count, "status_detail": "indexed"}
+    except HTTPException: raise
     except Exception as e:
+        file_path.unlink(missing_ok=True)
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=400, detail=f"Could not process {filename}: {e}")
 
 
-# ── Streaming Chat — fixed double retrieval ───────────────
+def _text_documents(text: str, filename: str, username: str, file_type: str):
+    from ingest.pdf_loader import chunk_text
+    chunks = chunk_text(text)
+    return [{"text": chunk, "metadata": {"source": filename, "type": file_type, "user": username, "chunk_id": i, "total_chunks": len(chunks), "timestamp": os.path.getmtime(UPLOADS_DIR / username / filename)}} for i, chunk in enumerate(chunks)]
+
+@app.delete("/sources/{username}/{filename}")
+async def delete_source(username: str, filename: str):
+    username, filename = normalize(username), os.path.basename(filename)
+    path = UPLOADS_DIR / username / filename
+    removed = get_vector_store(username).delete_source(filename)
+    path.unlink(missing_ok=True)
+    return {"status": "success", "filename": filename, "chunks_removed": removed}
 
 @app.post("/chat/stream")
 async def chat_stream(request: ChatRequest):
@@ -210,6 +281,7 @@ async def chat_stream(request: ChatRequest):
         try:
             username = normalize(request.username)
             query = request.message
+            conversation_id = request.conversation_id or str(uuid.uuid4())
 
             # Decision support
             decision = DecisionSupport(username)
@@ -221,6 +293,8 @@ async def chat_stream(request: ChatRequest):
             retriever = Retriever(username, vs, memory_store)
             retrieved = retriever.retrieve(enriched_query)  # single call
             context = retriever.build_context_from_retrieved(retrieved)
+            if not retrieved["sources"]:
+                context += "\n\nNo personal document matched this question strongly. State clearly that you could not find it in the user's documents and ask whether they want a general answer."
             sources = retrieved["sources"]
 
             print(f"   Retrieval: {round((time.time()-t0)*1000)}ms | "
@@ -229,7 +303,7 @@ async def chat_stream(request: ChatRequest):
             # Extract source chunks for frontend preview
             source_chunks = []
             for r in retrieved.get("raw_results", []):
-                if r.get("adjusted_score", r["relevance_score"]) > 0.0:
+                if r.get("adjusted_score", r["relevance_score"]) >= retrieved.get("minimum_relevance", 0.35):
                     source_chunks.append({
                         "filename": r["metadata"].get("source", "unknown"),
                         "page": r["metadata"].get("page"),
@@ -250,15 +324,18 @@ async def chat_stream(request: ChatRequest):
                 yield f"data: {json.dumps({'type': 'chunk', 'text': chunk})}\n\n"
 
             # Save to memory
-            interaction_id = memory_store.save_interaction(
-                username=username, query=query, response=full_response,
-                tags=[decision_result["intent"]], session_id=str(uuid.uuid4())[:8]
-            )
+            interaction_id = None
+            if request.save_to_memory:
+                interaction_id = memory_store.save_interaction(
+                    username=username, query=query, response=full_response,
+                    tags=[decision_result["intent"]], session_id=conversation_id
+                )
+            memory_store.save_conversation(username, conversation_id, query, query, full_response)
 
             total = round((time.time() - t0) * 1000)
             print(f"   Total response time: {total}ms")
 
-            yield f"data: {json.dumps({'type': 'done', 'interaction_id': interaction_id})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'interaction_id': interaction_id, 'conversation_id': conversation_id})}\n\n"
 
         except Exception as e:
             traceback.print_exc()
@@ -276,6 +353,7 @@ async def chat(request: ChatRequest):
     try:
         username = normalize(request.username)
         query = request.message
+        conversation_id = request.conversation_id or str(uuid.uuid4())
 
         decision = DecisionSupport(username)
         decision_result = decision.process(query)
@@ -285,6 +363,8 @@ async def chat(request: ChatRequest):
         retriever = Retriever(username, vs, memory_store)
         retrieved = retriever.retrieve(enriched_query)
         context = retriever.build_context_from_retrieved(retrieved)
+        if not retrieved["sources"]:
+            context += "\n\nNo personal document matched this question strongly. State clearly that you could not find it in the user's documents and ask whether they want a general answer."
         sources = retrieved["sources"]
 
         history = [dict(m) for m in request.conversation_history]
@@ -293,14 +373,17 @@ async def chat(request: ChatRequest):
             username=username, conversation_history=history
         )
 
-        interaction_id = memory_store.save_interaction(
-            username=username, query=query, response=response_text,
-            tags=[decision_result["intent"]], session_id=str(uuid.uuid4())[:8]
-        )
+        interaction_id = None
+        if request.save_to_memory:
+            interaction_id = memory_store.save_interaction(
+                username=username, query=query, response=response_text,
+                tags=[decision_result["intent"]], session_id=conversation_id
+            )
+        memory_store.save_conversation(username, conversation_id, query, query, response_text)
 
         source_chunks = []
         for r in retrieved.get("raw_results", []):
-            if r.get("adjusted_score", r["relevance_score"]) > 0.0:
+            if r.get("adjusted_score", r["relevance_score"]) >= retrieved.get("minimum_relevance", 0.35):
                 source_chunks.append({
                     "filename": r["metadata"].get("source", "unknown"),
                     "page": r["metadata"].get("page"),
@@ -355,6 +438,93 @@ async def get_sources(username: str):
     username = normalize(username)
     vs = get_vector_store(username)
     return {"username": username, "sources": vs.get_sources()}
+
+@app.get("/conversations/{username}")
+async def conversations(username: str): return {"conversations": memory_store.list_conversations(normalize(username))}
+
+@app.get("/conversations/{username}/{conversation_id}")
+async def conversation_detail(username: str, conversation_id: str): return {"conversation_id": conversation_id, "messages": memory_store.get_conversation(normalize(username), conversation_id)}
+
+@app.delete("/conversations/{username}/{conversation_id}")
+async def remove_conversation(username: str, conversation_id: str):
+    memory_store.delete_conversation(normalize(username), conversation_id)
+    return {"status": "success"}
+
+@app.put("/memory/{username}/{memory_id}")
+async def edit_memory(username: str, memory_id: int, request: MemoryRequest):
+    if not memory_store.update_memory(normalize(username), memory_id, request.query, request.response): raise HTTPException(status_code=404, detail="Memory not found")
+    return {"status": "success"}
+
+@app.put("/memory/{username}/{memory_id}/pin")
+async def pin_memory(username: str, memory_id: int, request: PinRequest):
+    if not memory_store.set_memory_pinned(normalize(username), memory_id, request.pinned): raise HTTPException(status_code=404, detail="Memory not found")
+    return {"status": "success", "pinned": request.pinned}
+
+@app.delete("/memory/{username}/{memory_id}")
+async def remove_memory(username: str, memory_id: int):
+    if not memory_store.delete_memory(normalize(username), memory_id): raise HTTPException(status_code=404, detail="Memory not found")
+    return {"status": "success"}
+
+@app.get("/tasks/{username}")
+async def tasks(username: str): return {"tasks": memory_store.list_tasks(normalize(username))}
+
+@app.post("/tasks/{username}")
+async def create_task(username: str, request: TaskRequest):
+    return {"id": memory_store.add_task(normalize(username), request.title.strip(), request.due_date, request.priority), "status": "success"}
+
+@app.put("/tasks/{username}/{task_id}")
+async def update_task(username: str, task_id: int, request: TaskRequest):
+    if not memory_store.update_task(normalize(username), task_id, request.completed): raise HTTPException(status_code=404, detail="Task not found")
+    return {"status": "success"}
+
+@app.delete("/tasks/{username}/{task_id}")
+async def remove_task(username: str, task_id: int):
+    if not memory_store.delete_task(normalize(username), task_id): raise HTTPException(status_code=404, detail="Task not found")
+    return {"status": "success"}
+
+@app.get("/calendar/{username}")
+async def calendar_events(username: str, start: Optional[str] = None, end: Optional[str] = None):
+    username = normalize(username)
+    events = []
+    for task in memory_store.list_tasks(username):
+        if task.get("due_date"):
+            events.append({"id": f"task-{task['id']}", "title": task["title"], "date": task["due_date"][:10], "kind": "task", "priority": task.get("priority", "medium"), "completed": bool(task.get("completed"))})
+    user_dir = UPLOADS_DIR / username
+    if user_dir.exists():
+        for path in user_dir.glob("*.ics"):
+            try:
+                from icalendar import Calendar
+                for event in Calendar.from_ical(path.read_bytes()).walk("VEVENT"):
+                    start_value = event.decoded("DTSTART")
+                    event_date = start_value.date().isoformat() if hasattr(start_value, "date") else str(start_value)[:10]
+                    events.append({"id": f"ics-{path.name}-{event.get('uid', event_date)}", "title": str(event.get("summary", "Calendar event")), "date": event_date, "kind": "event", "source": path.name})
+            except Exception:
+                continue
+    if start: events = [e for e in events if e["date"] >= start]
+    if end: events = [e for e in events if e["date"] <= end]
+    return {"events": sorted(events, key=lambda e: (e["date"], e["title"]))}
+
+@app.get("/export/{username}")
+async def export_user_data(username: str):
+    username = normalize(username)
+    return {"memories": memory_store.get_recent_memories(username, limit=10000), "conversations": memory_store.list_conversations(username), "tasks": memory_store.list_tasks(username), "sources": get_vector_store(username).get_sources()}
+
+@app.delete("/account/{username}")
+async def delete_user_data(username: str):
+    username = normalize(username)
+    conversations = memory_store.list_conversations(username)
+    for conversation in conversations: memory_store.delete_conversation(username, conversation["id"])
+    memory_store.clear_user_memory(username)
+    for task in memory_store.list_tasks(username): memory_store.delete_task(username, task["id"])
+    store = get_vector_store(username)
+    for source in store.get_sources(): store.delete_source(source)
+    import shutil as _shutil
+    _shutil.rmtree(UPLOADS_DIR / username, ignore_errors=True)
+    return {"status": "success"}
+
+@app.get("/", include_in_schema=False)
+async def frontend():
+    return FileResponse(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "frontend", "index.html"))
 
 @app.get("/health")
 async def health():
