@@ -48,13 +48,37 @@ class MemoryStore:
                     query TEXT NOT NULL,
                     response TEXT NOT NULL,
                     tags TEXT DEFAULT '[]',
-                    session_id TEXT DEFAULT ''
+                    session_id TEXT DEFAULT '',
+                    pinned INTEGER DEFAULT 0
                 )
             """)
             # Index for fast user-specific queries
             conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_username
                 ON memories(username)
+            """)
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(memories)")}
+            if "pinned" not in columns:
+                conn.execute("ALTER TABLE memories ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS conversations (
+                    id TEXT PRIMARY KEY, username TEXT NOT NULL, title TEXT NOT NULL,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS conversation_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT NOT NULL,
+                    username TEXT NOT NULL, timestamp TEXT NOT NULL,
+                    query TEXT NOT NULL, response TEXT NOT NULL
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL,
+                    title TEXT NOT NULL, due_date TEXT DEFAULT '', priority TEXT DEFAULT 'medium',
+                    completed INTEGER DEFAULT 0, created_at TEXT NOT NULL
+                )
             """)
             conn.commit()
 
@@ -90,7 +114,7 @@ class MemoryStore:
             rows = conn.execute("""
                 SELECT * FROM memories
                 WHERE username = ?
-                ORDER BY timestamp DESC
+                ORDER BY pinned DESC, timestamp DESC
                 LIMIT ?
             """, (username, limit)).fetchall()
 
@@ -154,3 +178,63 @@ class MemoryStore:
             conn.execute("DELETE FROM memories WHERE username = ?", (username,))
             conn.commit()
         print(f"🗑️  Cleared memory for user: {username}")
+
+
+    def update_memory(self, username: str, memory_id: int, query: str, response: str) -> bool:
+        with sqlite3.connect(self.db_path) as conn:
+            cur = conn.execute("UPDATE memories SET query=?, response=? WHERE id=? AND username=?", (query, response, memory_id, username))
+            return cur.rowcount > 0
+
+    def delete_memory(self, username: str, memory_id: int) -> bool:
+        with sqlite3.connect(self.db_path) as conn:
+            cur = conn.execute("DELETE FROM memories WHERE id=? AND username=?", (memory_id, username))
+            return cur.rowcount > 0
+
+    def set_memory_pinned(self, username: str, memory_id: int, pinned: bool) -> bool:
+        with sqlite3.connect(self.db_path) as conn:
+            cur = conn.execute("UPDATE memories SET pinned=? WHERE id=? AND username=?", (int(pinned), memory_id, username))
+            return cur.rowcount > 0
+
+    def save_conversation(self, username: str, conversation_id: str, title: str, query: str, response: str):
+        now = datetime.now().isoformat()
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("INSERT INTO conversations VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at", (conversation_id, username, title[:120] or "New conversation", now, now))
+            conn.execute("INSERT INTO conversation_messages(conversation_id,username,timestamp,query,response) VALUES(?,?,?,?,?)", (conversation_id, username, now, query, response))
+
+    def list_conversations(self, username: str):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute("SELECT c.*, (SELECT COUNT(*) FROM conversation_messages m WHERE m.username=c.username AND m.conversation_id=c.id) AS message_count FROM conversations c WHERE username=? ORDER BY updated_at DESC", (username,)).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_conversation(self, username: str, conversation_id: str):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute("SELECT * FROM memories WHERE username=? AND session_id=? ORDER BY timestamp", (username,)).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_conversation(self, username: str, conversation_id: str):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("DELETE FROM conversations WHERE username=? AND id=?", (username, conversation_id))
+            conn.execute("DELETE FROM memories WHERE username=? AND session_id=?", (username, conversation_id))
+            conn.execute("DELETE FROM conversation_messages WHERE username=? AND conversation_id=?", (username, conversation_id))
+
+    def list_tasks(self, username: str):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(r) for r in conn.execute("SELECT * FROM tasks WHERE username=? ORDER BY completed, due_date, id DESC", (username,)).fetchall()]
+
+    def add_task(self, username: str, title: str, due_date: str = "", priority: str = "medium"):
+        with sqlite3.connect(self.db_path) as conn:
+            cur = conn.execute("INSERT INTO tasks(username,title,due_date,priority,created_at) VALUES(?,?,?,?,?)", (username, title, due_date, priority, datetime.now().isoformat()))
+            return cur.lastrowid
+
+    def update_task(self, username: str, task_id: int, completed: bool):
+        with sqlite3.connect(self.db_path) as conn:
+            cur = conn.execute("UPDATE tasks SET completed=? WHERE username=? AND id=?", (int(completed), username, task_id))
+            return cur.rowcount > 0
+
+    def delete_task(self, username: str, task_id: int):
+        with sqlite3.connect(self.db_path) as conn:
+            cur = conn.execute("DELETE FROM tasks WHERE username=? AND id=?", (username, task_id))
+            return cur.rowcount > 0
