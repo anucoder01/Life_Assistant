@@ -135,3 +135,10 @@ LifeAssistant/
 **Copyright (c) 2026 Anu (anucoder01). All Rights Reserved.**
 
 This project is proprietary and closed-source. You may not copy, modify, distribute, or use this code for any purpose without explicit written permission from the copyright holder.
+
+
+### Optional local OCR and development login
+
+Scanned PDF OCR uses the `pytesseract` and Pillow Python packages plus the Tesseract OCR application installed on the computer. Add the Tesseract executable to `PATH` (or configure `pytesseract.pytesseract.tesseract_cmd`) before uploading scanned PDFs.
+
+The username-only development login is disabled by default. To enable it for local development, set `LIFEASSISTANT_ALLOW_DEV_BYPASS=1` before starting the API. Normal API access uses an eight-hour in-memory bearer session issued by face authentication.

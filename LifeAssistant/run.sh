@@ -36,9 +36,9 @@ echo "   (Press Ctrl+C to stop)"
 echo ""
 
 # Open browser after a short delay
-(sleep 2 && open frontend/index.html 2>/dev/null || \
-           xdg-open frontend/index.html 2>/dev/null || \
-           echo "Open frontend/index.html in your browser") &
+(sleep 2 && open http://127.0.0.1:8000/ 2>/dev/null || \
+           xdg-open http://127.0.0.1:8000/ 2>/dev/null || \
+           echo "Open http://127.0.0.1:8000/ in your browser") &
 
 # Start server
 python api/main.py
