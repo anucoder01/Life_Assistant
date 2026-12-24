@@ -154,3 +154,11 @@ class VectorStore:
             if "source" in meta:
                 sources.add(meta["source"])
         return sorted(list(sources))
+
+    def delete_source(self, source: str) -> int:
+        """Remove all indexed chunks belonging to one source."""
+        matches = self.collection.get(where={"source": {"$eq": source}}, include=[])
+        ids = matches.get("ids", [])
+        if ids:
+            self.collection.delete(ids=ids)
+        return len(ids)

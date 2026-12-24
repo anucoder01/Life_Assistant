@@ -163,8 +163,9 @@ class Retriever:
         doc_context_parts = []
         sources_used = []
 
+        minimum_score = float(os.getenv("LIFEASSISTANT_MIN_RELEVANCE", "0.35"))
         for result in reranked_results:
-            if result.get("adjusted_score", result["relevance_score"]) > 0.0:
+            if result.get("adjusted_score", result["relevance_score"]) >= minimum_score:
                 source = result["metadata"].get("source", "unknown")
                 if source not in sources_used:
                     sources_used.append(source)
@@ -195,7 +196,8 @@ class Retriever:
             "memory_context": memory_context,
             "sources": sources_used,
             "raw_results": reranked_results,
-            "has_context": bool(document_context or memory_context)
+            "has_context": bool(document_context or memory_context),
+            "minimum_relevance": float(os.getenv("LIFEASSISTANT_MIN_RELEVANCE", "0.35"))
         }
 
     def build_context_from_retrieved(self, retrieved: Dict) -> str:

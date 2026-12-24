@@ -80,8 +80,20 @@ def load_pdf(pdf_path: str, username: str) -> List[Dict]:
     mtime = os.path.getmtime(pdf_path)
 
     for page_num, page in enumerate(doc):
-        text = page.get_text()
-        if not text.strip():
+        text = page.get_text().strip()
+        # OCR image-only/scanned pages with local Tesseract when available.
+        if len(text) < 30 and page.get_images(full=True):
+            try:
+                import pytesseract
+                pix = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+                from PIL import Image
+                import io
+                text = pytesseract.image_to_string(Image.open(io.BytesIO(pix.tobytes("png")))).strip()
+            except ImportError as exc:
+                raise RuntimeError("Scanned PDF detected. Install pytesseract and the Tesseract OCR application to ingest it.") from exc
+            except Exception as exc:
+                raise RuntimeError(f"OCR failed on PDF page {page_num + 1}: {exc}") from exc
+        if not text:
             continue
         page_chunks = chunk_text(text)
         for chunk in page_chunks:
