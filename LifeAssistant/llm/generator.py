@@ -41,12 +41,12 @@ class LLMGenerator:
                 from google import genai
                 self.providers.append((name, genai.Client(api_key=GEMINI_API_KEY)))
 
-        if not self.providers:
-            raise ValueError(
-                "No configured LLM provider. Set GROQ_API_KEY and/or "
-                "GEMINI_API_KEY, and optionally set LLM_PROVIDERS=groq,gemini."
-            )
-        print("LLM providers ready: " + ", ".join(p[0] for p in self.providers))
+        if self.providers:
+            print("LLM providers ready: " + ", ".join(p[0] for p in self.providers))
+        else:
+            # Keep the API and frontend available even before the user configures
+            # an inference provider. Chat calls will give a focused error below.
+            print("No LLM provider configured; chat generation is disabled.")
 
     def _build_messages(self, query: str, context: str, username: str,
                         conversation_history: list) -> list:
@@ -91,6 +91,11 @@ class LLMGenerator:
                  conversation_history: list = None) -> str:
         messages = self._build_messages(query, context, username, conversation_history)
         errors = []
+        if not self.providers:
+            raise RuntimeError(
+                "Chat is unavailable because no LLM provider is configured. "
+                "Set GROQ_API_KEY or GEMINI_API_KEY and restart the server."
+            )
         for name, client in self.providers:
             try:
                 answer = self._generate_with(name, client, messages)
@@ -136,6 +141,11 @@ class LLMGenerator:
         """Fail over until a provider emits its first token; after that, errors surface."""
         messages = self._build_messages(query, context, username, conversation_history)
         errors = []
+        if not self.providers:
+            raise RuntimeError(
+                "Chat is unavailable because no LLM provider is configured. "
+                "Set GROQ_API_KEY or GEMINI_API_KEY and restart the server."
+            )
         for name, client in self.providers:
             emitted = False
             try:

@@ -24,7 +24,7 @@ def get_model():
     """Load DeepFace model once and cache it."""
     global _deepface_model
     if _deepface_model is None:
-        print("🔄 Loading FaceNet model (one-time, ~3 seconds)...")
+        print("Loading FaceNet model (one-time, ~3 seconds)...")
         from deepface import DeepFace
         # Warm up by running a dummy image — forces model load
         dummy = np.zeros((100, 100, 3), dtype=np.uint8)
@@ -38,7 +38,7 @@ def get_model():
         except Exception:
             pass
         _deepface_model = True  # flag that model is loaded
-        print("✅ FaceNet model ready (cached for all future requests)")
+        print("FaceNet model ready (cached for all future requests)")
     return True
 
 
@@ -52,7 +52,7 @@ def load_registered_faces(force_reload: bool = False) -> dict:
             username = face_file.stem
             _registered_faces[username] = np.load(face_file)
         _faces_loaded_at = time.time()
-        print(f"👤 Loaded {len(_registered_faces)} registered face(s): {list(_registered_faces.keys())}")
+        print(f"Loaded {len(_registered_faces)} registered face(s): {list(_registered_faces.keys())}")
     return _registered_faces
 
 
@@ -91,7 +91,7 @@ def authenticate_from_image(image_base64: str) -> Optional[str]:
     registered_faces = load_registered_faces()
 
     if not registered_faces:
-        print("⚠️  No registered faces found.")
+        print("No registered faces found.")
         return None
 
     # Decode base64 image
@@ -104,7 +104,7 @@ def authenticate_from_image(image_base64: str) -> Optional[str]:
         if frame is None:
             return None
     except Exception as e:
-        print(f"❌ Image decode error: {e}")
+        print(f"Image decode error: {e}")
         return None
 
     # Get embedding (fast — model already in memory)
@@ -127,10 +127,10 @@ def authenticate_from_image(image_base64: str) -> Optional[str]:
             best_match = uname
 
     if best_score >= SIMILARITY_THRESHOLD:
-        print(f"✅ Authenticated: {best_match} ({best_score:.3f}) in {(time.time()-t0)*1000:.0f}ms")
+        print(f"Authenticated: {best_match} ({best_score:.3f}) in {(time.time()-t0)*1000:.0f}ms")
         return best_match
 
-    print(f"❌ No match. Best: {best_score:.3f}")
+    print(f"No match. Best: {best_score:.3f}")
     return None
 
 
