@@ -409,9 +409,24 @@
       <div style="font-size:20px;margin-bottom:4px">📎</div>
       Click to upload PDF, TXT, MD, or JSON
     </div>
-    <input type="file" id="file-input" accept=".pdf,.txt,.md,.json" onchange="uploadFile(event)">
+    <div id="upload-status" style="padding:0 14px 8px;font-size:11px;color:var(--muted)" aria-live="polite"></div>
+    <input type="file" id="file-input" accept=".pdf,.txt,.md,.json,.docx,.csv,.ics" onchange="uploadFile(event)">
     <div class="sources-list" id="sources-list">
       <div style="padding:10px;font-size:12px;color:var(--muted);text-align:center">No files ingested yet</div>
+    </div>
+    <div class="sidebar-section">Tasks</div>
+    <div style="display:flex;gap:6px;padding:0 12px 8px;flex-wrap:wrap">
+      <button class="mini-action" onclick="addTask()">Add task</button>
+      <button class="mini-action" onclick="showDailyBriefing()">Today</button>
+      <button class="mini-action" onclick="enableTaskReminders()">Alerts</button>
+      <button class="mini-action" onclick="toggleCalendar(true)">Calendar</button>
+    </div>
+    <div class="sources-list" id="task-list" style="flex:0 1 150px"></div>
+    <div class="sidebar-section">Saved chats</div>
+    <div class="sources-list" id="conversation-list" style="flex:0 1 110px"></div>
+    <div style="display:flex;gap:6px;padding:8px 12px;flex-wrap:wrap">
+      <button class="mini-action" onclick="manageMemory()">Memories</button>
+      <button class="mini-action" onclick="exportData()">Export data</button>
     </div>
     <div class="sidebar-footer">
       <button class="logout-btn" onclick="logout()">🔒 Lock Session</button>
@@ -982,6 +997,8 @@ function addMessage(role, text, sources = []) {
 async function uploadFile(event) {
   const file = event.target.files[0];
   if (!file || !currentUser) return;
+  const status = document.getElementById('upload-status');
+  status.textContent = `Processing ${file.name}...`;
   showToast(`Uploading ${file.name}...`, '');
   const formData = new FormData();
   formData.append('username', currentUser);
@@ -990,10 +1007,12 @@ async function uploadFile(event) {
     const r = await fetch(`${API_BASE}/ingest`, { method:'POST', body:formData });
     if (r.ok) {
       const data = await r.json();
+      status.textContent = `${file.name}: indexed (${data.chunks_ingested} chunks)`;
       showToast(`✓ ${file.name} — ${data.chunks_ingested} chunks`, 'success');
       loadSources();
     } else {
       const err = await r.json();
+      status.textContent = `${file.name}: failed — ${err.detail||'Upload failed'}`;
       showToast(`✗ ${err.detail||'Upload failed'}`, 'error');
     }
   } catch(e) { showToast('✗ Server not reachable','error'); }
@@ -1045,6 +1064,7 @@ async function openConversation(id) {
 async function loadTasks() {
   if(!currentUser)return;const r=await fetch(`${API_BASE}/tasks/${encodeURIComponent(currentUser)}`);if(!r.ok)return;
   const data=await r.json(),list=document.getElementById('task-list');list.replaceChildren();
+  if(!data.tasks.length){list.textContent='No tasks yet';return}
   data.tasks.forEach(t=>{const row=document.createElement('div');row.className='source-item';const cb=document.createElement('input');cb.type='checkbox';cb.checked=!!t.completed;cb.onchange=async()=>{await fetch(`${API_BASE}/tasks/${currentUser}/${t.id}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({completed:cb.checked})});loadTasks()};const title=document.createElement('span');title.className='item-label';title.textContent=t.title;title.style.textDecoration=t.completed?'line-through':'';const del=document.createElement('button');del.className='item-action';del.textContent='?';del.onclick=async()=>{await fetch(`${API_BASE}/tasks/${currentUser}/${t.id}`,{method:'DELETE'});loadTasks()};row.append(cb,title,del);list.appendChild(row)});
 }
 
@@ -1291,6 +1311,69 @@ function scrollToChunk(idx, page) {
     });
   }, 500);
 })();
+// Task editing, a local daily briefing, and browser reminders for tasks due today.
+async function loadTasks() {
+  if (!currentUser) return;
+  const r = await fetch(`${API_BASE}/tasks/${encodeURIComponent(currentUser)}`);
+  if (!r.ok) return;
+  const {tasks} = await r.json(), list = document.getElementById('task-list');
+  list.replaceChildren();
+  if (!tasks.length) { list.textContent = 'No tasks yet'; return; }
+  tasks.forEach(task => {
+    const row = document.createElement('div'); row.className = 'source-item';
+    const check = document.createElement('input'); check.type = 'checkbox'; check.checked = !!task.completed;
+    check.onchange = async () => { await fetch(`${API_BASE}/tasks/${encodeURIComponent(currentUser)}/${task.id}`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({completed:check.checked})}); loadTasks(); };
+    const label = document.createElement('span'); label.className = 'item-label'; label.textContent = task.title;
+    label.title = `${task.due_date || 'No due date'} · ${task.priority || 'medium'} — click to edit`;
+    label.style.textDecoration = task.completed ? 'line-through' : '';
+    label.onclick = () => editTask(task);
+    const remove = document.createElement('button'); remove.className = 'item-action'; remove.textContent = '×'; remove.title = 'Delete task';
+    remove.onclick = async () => { if (confirm(`Delete “${task.title}”?`)) { await fetch(`${API_BASE}/tasks/${encodeURIComponent(currentUser)}/${task.id}`, {method:'DELETE'}); loadTasks(); } };
+    row.append(check, label, remove); list.appendChild(row);
+  });
+  remindDueTasks(tasks);
+}
+
+async function editTask(task) {
+  const title = prompt('Task title', task.title); if (title === null || !title.trim()) return;
+  const due_date = prompt('Due date (YYYY-MM-DD, blank to clear)', task.due_date || ''); if (due_date === null) return;
+  const priority = prompt('Priority: low, medium, high', task.priority || 'medium'); if (priority === null) return;
+  const r = await fetch(`${API_BASE}/tasks/${encodeURIComponent(currentUser)}/${task.id}`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:title.trim(), due_date, priority})});
+  if (!r.ok) { const error = await r.json(); showToast(error.detail || 'Could not update task', 'error'); return; }
+  loadTasks(); showToast('Task updated', 'success');
+}
+
+async function showDailyBriefing() {
+  if (!currentUser) return;
+  const r = await fetch(`${API_BASE}/briefing/${encodeURIComponent(currentUser)}`);
+  if (!r.ok) return showToast('Could not load today’s briefing', 'error');
+  const brief = await r.json();
+  const lines = [`## Today · ${brief.date}`, `Open tasks: ${brief.open_task_count}`, `Indexed documents: ${brief.document_count}`];
+  if (brief.tasks_due.length) lines.push('', '### Tasks due today', ...brief.tasks_due.map(t => `- ${t.title} (${t.priority})`));
+  if (brief.events.length) lines.push('', '### Schedule', ...brief.events.map(e => `- ${e.event_time ? e.event_time + ' · ' : ''}${e.title}`));
+  if (!brief.tasks_due.length && !brief.events.length) lines.push('', 'No tasks or schedule events are due today.');
+  addMessage('ai', lines.join('\n'));
+}
+
+async function enableTaskReminders() {
+  if (!('Notification' in window)) return showToast('This browser does not support notifications', 'error');
+  const permission = await Notification.requestPermission();
+  if (permission === 'granted') { showToast('Task reminders enabled while this app is open', 'success'); loadTasks(); }
+  else showToast('Notification permission was not granted', 'error');
+}
+
+function remindDueTasks(tasks) {
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  const now = new Date();
+  const today = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')}`;
+  tasks.filter(t => !t.completed && (t.due_date || '').slice(0,10) === today).forEach(task => {
+    const key = `la-reminded-${currentUser}-${task.id}-${today}`;
+    if (localStorage.getItem(key)) return;
+    new Notification('LifeAssistant task due today', {body: task.title});
+    localStorage.setItem(key, '1');
+  });
+}
+
 </script>
 </body>
 </html>
