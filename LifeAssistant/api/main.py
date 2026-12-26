@@ -72,14 +72,14 @@ def get_vector_store(username: str) -> VectorStore:
 # so the FIRST face scan is fast instead of taking 3+ seconds.
 @app.on_event("startup")
 async def startup_event():
-    print("\n🚀 Pre-warming face recognition model...")
+    print("\nPre-warming face recognition model...")
     try:
         from face_auth.authenticate import get_model, load_registered_faces
         get_model()           # Load FaceNet into memory
         load_registered_faces()  # Cache face encodings
-        print("✅ Face model ready\n")
+        print("Face model ready\n")
     except Exception as e:
-        print(f"⚠️  Face model pre-warm failed: {e}\n")
+        print(f"Face model pre-warm failed: {e}\n")
 
 
 # ── Request models ────────────────────────────────────────
@@ -92,10 +92,10 @@ class ChatRequest(BaseModel):
     conversation_history: List[dict] = Field(default_factory=list)
 
 class TaskRequest(BaseModel):
-    title: str
-    due_date: str = ""
-    priority: str = "medium"
-    completed: bool = False
+    title: Optional[str] = None
+    due_date: Optional[str] = None
+    priority: Optional[str] = None
+    completed: Optional[bool] = None
 
 class MemoryRequest(BaseModel):
     query: str
@@ -252,6 +252,8 @@ async def ingest_file(username: str = Form(...), file: UploadFile = File(...)):
         vs = get_vector_store(username)
         vs.delete_source(filename)
         count = vs.add_documents(documents)
+        if suffix == "json":
+            memory_store.replace_schedule_events(username, filename, _parse_schedule_events(content))
         return {"status": "success", "filename": filename, "chunks_ingested": count, "status_detail": "indexed"}
     except HTTPException: raise
     except Exception as e:
@@ -265,12 +267,29 @@ def _text_documents(text: str, filename: str, username: str, file_type: str):
     chunks = chunk_text(text)
     return [{"text": chunk, "metadata": {"source": filename, "type": file_type, "user": username, "chunk_id": i, "total_chunks": len(chunks), "timestamp": os.path.getmtime(UPLOADS_DIR / username / filename)}} for i, chunk in enumerate(chunks)]
 
+
+def _parse_schedule_events(content: bytes):
+    data = json.loads(content.decode("utf-8-sig"))
+    items = data.get("schedule", data if isinstance(data, list) else []) if isinstance(data, (dict, list)) else []
+    events = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        date = str(item.get("date", ""))[:10]
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+            continue
+        events.append({"date": date, "time": str(item.get("time", "")),
+                       "title": str(item.get("task") or item.get("title") or item.get("event") or "Schedule event"),
+                       "details": json.dumps(item, ensure_ascii=False)})
+    return events
+
 @app.delete("/sources/{username}/{filename}")
 async def delete_source(username: str, filename: str):
     username, filename = normalize(username), os.path.basename(filename)
     path = UPLOADS_DIR / username / filename
     removed = get_vector_store(username).delete_source(filename)
     path.unlink(missing_ok=True)
+    memory_store.delete_schedule_source(username, filename)
     return {"status": "success", "filename": filename, "chunks_removed": removed}
 
 @app.post("/chat/stream")
@@ -470,11 +489,18 @@ async def tasks(username: str): return {"tasks": memory_store.list_tasks(normali
 
 @app.post("/tasks/{username}")
 async def create_task(username: str, request: TaskRequest):
-    return {"id": memory_store.add_task(normalize(username), request.title.strip(), request.due_date, request.priority), "status": "success"}
+    if not request.title or not request.title.strip(): raise HTTPException(status_code=400, detail="Task title cannot be empty.")
+    if request.priority not in {None, "low", "medium", "high"}: raise HTTPException(status_code=400, detail="Priority must be low, medium, or high.")
+    return {"id": memory_store.add_task(normalize(username), request.title.strip(), request.due_date or "", request.priority or "medium"), "status": "success"}
 
 @app.put("/tasks/{username}/{task_id}")
 async def update_task(username: str, task_id: int, request: TaskRequest):
-    if not memory_store.update_task(normalize(username), task_id, request.completed): raise HTTPException(status_code=404, detail="Task not found")
+    username = normalize(username)
+    if request.title is not None and not request.title.strip(): raise HTTPException(status_code=400, detail="Task title cannot be empty.")
+    if request.priority is not None and request.priority not in {"low", "medium", "high"}: raise HTTPException(status_code=400, detail="Priority must be low, medium, or high.")
+    if not memory_store.update_task(username, task_id, request.completed,
+                                    request.title.strip() if request.title is not None else None,
+                                    request.due_date, request.priority): raise HTTPException(status_code=404, detail="Task not found")
     return {"status": "success"}
 
 @app.delete("/tasks/{username}/{task_id}")
@@ -489,6 +515,8 @@ async def calendar_events(username: str, start: Optional[str] = None, end: Optio
     for task in memory_store.list_tasks(username):
         if task.get("due_date"):
             events.append({"id": f"task-{task['id']}", "title": task["title"], "date": task["due_date"][:10], "kind": "task", "priority": task.get("priority", "medium"), "completed": bool(task.get("completed"))})
+    for event in memory_store.list_schedule_events(username):
+        events.append({"id": f"schedule-{event['id']}", "title": event["title"], "date": event["event_date"], "time": event["event_time"], "kind": "event", "source": event["source"]})
     user_dir = UPLOADS_DIR / username
     if user_dir.exists():
         for path in user_dir.glob("*.ics"):
@@ -504,6 +532,16 @@ async def calendar_events(username: str, start: Optional[str] = None, end: Optio
     if end: events = [e for e in events if e["date"] <= end]
     return {"events": sorted(events, key=lambda e: (e["date"], e["title"]))}
 
+@app.get("/briefing/{username}")
+async def daily_briefing(username: str):
+    username = normalize(username)
+    today = time.strftime("%Y-%m-%d")
+    tasks = [t for t in memory_store.list_tasks(username) if t.get("due_date", "")[:10] == today and not t.get("completed")]
+    events = [e for e in memory_store.list_schedule_events(username) if e["event_date"] == today]
+    return {"date": today, "tasks_due": tasks, "events": events,
+            "open_task_count": sum(not t.get("completed") for t in memory_store.list_tasks(username)),
+            "document_count": len(get_vector_store(username).get_sources())}
+
 @app.get("/export/{username}")
 async def export_user_data(username: str):
     username = normalize(username)
@@ -515,9 +553,12 @@ async def delete_user_data(username: str):
     conversations = memory_store.list_conversations(username)
     for conversation in conversations: memory_store.delete_conversation(username, conversation["id"])
     memory_store.clear_user_memory(username)
+    memory_store.clear_schedule_events(username)
     for task in memory_store.list_tasks(username): memory_store.delete_task(username, task["id"])
     store = get_vector_store(username)
-    for source in store.get_sources(): store.delete_source(source)
+    for source in store.get_sources():
+        store.delete_source(source)
+        memory_store.delete_schedule_source(username, source)
     import shutil as _shutil
     _shutil.rmtree(UPLOADS_DIR / username, ignore_errors=True)
     return {"status": "success"}

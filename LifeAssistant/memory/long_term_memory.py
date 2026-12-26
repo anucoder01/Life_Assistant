@@ -80,6 +80,13 @@ class MemoryStore:
                     completed INTEGER DEFAULT 0, created_at TEXT NOT NULL
                 )
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS schedule_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL,
+                    source TEXT NOT NULL, title TEXT NOT NULL, event_date TEXT NOT NULL,
+                    event_time TEXT DEFAULT '', details TEXT DEFAULT ''
+                )
+            """)
             conn.commit()
 
     def save_interaction(self, username: str, query: str,
@@ -229,12 +236,45 @@ class MemoryStore:
             cur = conn.execute("INSERT INTO tasks(username,title,due_date,priority,created_at) VALUES(?,?,?,?,?)", (username, title, due_date, priority, datetime.now().isoformat()))
             return cur.lastrowid
 
-    def update_task(self, username: str, task_id: int, completed: bool):
+    def update_task(self, username: str, task_id: int, completed: bool = None,
+                    title: str = None, due_date: str = None, priority: str = None):
+        fields, values = [], []
+        for name, value in (("completed", None if completed is None else int(completed)),
+                            ("title", title), ("due_date", due_date), ("priority", priority)):
+            if value is not None:
+                fields.append(f"{name}=?")
+                values.append(value)
+        if not fields:
+            return False
+        values.extend((username, task_id))
         with sqlite3.connect(self.db_path) as conn:
-            cur = conn.execute("UPDATE tasks SET completed=? WHERE username=? AND id=?", (int(completed), username, task_id))
+            cur = conn.execute(f"UPDATE tasks SET {', '.join(fields)} WHERE username=? AND id=?", values)
             return cur.rowcount > 0
 
     def delete_task(self, username: str, task_id: int):
         with sqlite3.connect(self.db_path) as conn:
             cur = conn.execute("DELETE FROM tasks WHERE username=? AND id=?", (username, task_id))
             return cur.rowcount > 0
+
+    def replace_schedule_events(self, username: str, source: str, events: list):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("DELETE FROM schedule_events WHERE username=? AND source=?", (username, source))
+            conn.executemany(
+                "INSERT INTO schedule_events(username,source,title,event_date,event_time,details) VALUES(?,?,?,?,?,?)",
+                [(username, source, e["title"], e["date"], e.get("time", ""), e.get("details", "")) for e in events]
+            )
+
+    def list_schedule_events(self, username: str):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(r) for r in conn.execute(
+                "SELECT * FROM schedule_events WHERE username=? ORDER BY event_date,event_time,title", (username,)
+            ).fetchall()]
+
+    def delete_schedule_source(self, username: str, source: str):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("DELETE FROM schedule_events WHERE username=? AND source=?", (username, source))
+
+    def clear_schedule_events(self, username: str):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("DELETE FROM schedule_events WHERE username=?", (username,))
