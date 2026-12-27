@@ -426,7 +426,10 @@
     <div class="sources-list" id="conversation-list" style="flex:0 1 110px"></div>
     <div style="display:flex;gap:6px;padding:8px 12px;flex-wrap:wrap">
       <button class="mini-action" onclick="manageMemory()">Memories</button>
+      <button class="mini-action" onclick="manageSettings()">Settings</button>
       <button class="mini-action" onclick="exportData()">Export data</button>
+      <button class="mini-action" onclick="document.getElementById('restore-input').click()">Restore backup</button>
+      <input type="file" id="restore-input" accept=".zip" hidden onchange="restoreBackup(event)">
     </div>
     <div class="sidebar-footer">
       <button class="logout-btn" onclick="logout()">🔒 Lock Session</button>
@@ -446,7 +449,7 @@
         <textarea id="message-input" placeholder="Ask anything about your notes, schedule, or tasks..." rows="1" onkeydown="handleKey(event)" oninput="autoResize(this)"></textarea>
         <button class="send-btn" id="send-btn" onclick="sendMessage()">↑</button>
       </div>
-      <label style="display:inline-flex;align-items:center;gap:6px;margin-top:10px;color:var(--muted);font-size:11px"><input type="checkbox" id="save-memory-toggle" checked> Save this chat to long-term memory</label>
+      <label style="display:inline-flex;align-items:center;gap:6px;margin-top:10px;color:var(--muted);font-size:11px"><input type="checkbox" id="save-memory-toggle" checked onchange="saveMemoryPreference(this.checked)"> Save this chat to long-term memory</label>
       <div class="input-hints">
         <span class="hint-chip" onclick="useHint(this)">📅 What's on my schedule today?</span>
         <span class="hint-chip" onclick="useHint(this)">📚 Summarize my PDF notes</span>
@@ -810,6 +813,7 @@ function showApp(username) {
   document.getElementById('app').style.display = 'flex';
   document.getElementById('sidebar-username').textContent = username;
   document.getElementById('sidebar-avatar').textContent = username.charAt(0).toUpperCase();
+  loadUserSettings();
 }
 
 function addWelcomeMessage(username) {
@@ -1222,6 +1226,7 @@ async function showFilePreview(filename, chunks) {
           <span>${chunk.page ? `Page ${chunk.page}` : 'Note Segment'}</span>
           <span class="chunk-card-score">Score: ${chunk.score}</span>
         </div>
+      <div style="font-size:11px;color:var(--muted);padding:4px 0">${escapeHtml(chunk.reason || 'Relevant match from your uploaded data.')}</div>
         <div class="chunk-card-text">${escapeHtml(chunk.text)}</div>
       </div>
     `).join('');
@@ -1358,7 +1363,7 @@ async function showDailyBriefing() {
 async function enableTaskReminders() {
   if (!('Notification' in window)) return showToast('This browser does not support notifications', 'error');
   const permission = await Notification.requestPermission();
-  if (permission === 'granted') { showToast('Task reminders enabled while this app is open', 'success'); loadTasks(); }
+  if (permission === 'granted') { showToast('Task and calendar reminders enabled while this app is open', 'success'); loadTasks(); checkScheduledNotifications(); }
   else showToast('Notification permission was not granted', 'error');
 }
 
@@ -1372,6 +1377,120 @@ function remindDueTasks(tasks) {
     new Notification('LifeAssistant task due today', {body: task.title});
     localStorage.setItem(key, '1');
   });
+}
+
+async function checkScheduledNotifications() {
+  if (!currentUser || !('Notification' in window) || Notification.permission !== 'granted') return;
+  const now = new Date();
+  const date = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')}`;
+  const clock = `${String(now.getHours()).padStart(2,'0')}:${String(now.getMinutes()).padStart(2,'0')}`;
+  if (userPreferences.daily_briefing_time && clock === userPreferences.daily_briefing_time) {
+    const key = `la-briefing-${currentUser}-${date}`;
+    if (!localStorage.getItem(key)) {
+      try {
+        const r = await fetch(`${API_BASE}/briefing/${encodeURIComponent(currentUser)}`);
+        if (r.ok) {
+          const b = await r.json();
+          new Notification('Your LifeAssistant daily briefing', {body:`${b.tasks_due.length} tasks due, ${b.events.length} schedule events today.`});
+          localStorage.setItem(key, '1');
+        }
+      } catch (_) {}
+    }
+  }
+  const lead = Number(userPreferences.event_reminder_minutes || 0);
+  if (lead <= 0) return;
+  try {
+    const r = await fetch(`${API_BASE}/calendar/${encodeURIComponent(currentUser)}`);
+    if (!r.ok) return;
+    const {events} = await r.json();
+    events.filter(e => e.kind === 'event' && e.date === date && e.time).forEach(e => {
+      const startsAt = new Date(`${e.date}T${e.time}:00`);
+      const minutesUntil = (startsAt.getTime() - now.getTime()) / 60000;
+      if (minutesUntil < 0 || minutesUntil > lead) return;
+      const key = `la-event-${currentUser}-${e.id}-${date}`;
+      if (localStorage.getItem(key)) return;
+      new Notification('Calendar event coming up', {body:`${e.title} · ${e.time}`});
+      localStorage.setItem(key, '1');
+    });
+  } catch (_) {}
+}
+
+let userPreferences = {save_to_memory:true, minimum_relevance:0.35, memory_retention_days:0, event_reminder_minutes:15, daily_briefing_time:''};
+let reminderTimer = null;
+
+async function loadUserSettings() {
+  if (!currentUser) return;
+  const r = await fetch(`${API_BASE}/settings/${encodeURIComponent(currentUser)}`);
+  if (!r.ok) return;
+  userPreferences = (await r.json()).settings;
+  const toggle = document.getElementById('save-memory-toggle');
+  if (toggle) toggle.checked = userPreferences.save_to_memory;
+  if (!reminderTimer) reminderTimer = setInterval(checkScheduledNotifications, 30000);
+}
+
+async function saveMemoryPreference(enabled) {
+  userPreferences.save_to_memory = enabled;
+  const r = await fetch(`${API_BASE}/settings/${encodeURIComponent(currentUser)}`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(userPreferences)});
+  if (!r.ok) showToast('Could not save memory preference', 'error');
+}
+
+async function manageSettings() {
+  await loadUserSettings();
+  const min = prompt('Minimum source relevance (0 to 1). Higher values require closer matches.', String(userPreferences.minimum_relevance));
+  if (min === null) return;
+  const threshold = Number(min);
+  if (!Number.isFinite(threshold) || threshold < 0 || threshold > 1) return showToast('Relevance must be between 0 and 1', 'error');
+  const keep = prompt('Keep unpinned memories for how many days? Enter 0 for unlimited.', String(userPreferences.memory_retention_days));
+  if (keep === null) return;
+  const days = Number(keep);
+  if (!Number.isInteger(days) || days < 0 || days > 36500) return showToast('Enter 0 or a whole number of days', 'error');
+  const lead = prompt('Remind before calendar events (minutes). Enter 0 to disable.', String(userPreferences.event_reminder_minutes));
+  if (lead === null) return;
+  const leadMinutes = Number(lead);
+  if (!Number.isInteger(leadMinutes) || leadMinutes < 0 || leadMinutes > 1440) return showToast('Reminder lead must be 0 to 1440 minutes', 'error');
+  const briefingTime = prompt('Daily briefing notification time in 24-hour HH:MM format. Leave blank to disable.', userPreferences.daily_briefing_time || '');
+  if (briefingTime === null) return;
+  if (briefingTime && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(briefingTime)) return showToast('Use 24-hour HH:MM time or leave blank', 'error');
+  userPreferences.minimum_relevance = threshold;
+  userPreferences.memory_retention_days = days;
+  userPreferences.event_reminder_minutes = leadMinutes;
+  userPreferences.daily_briefing_time = briefingTime;
+  const saved = await fetch(`${API_BASE}/settings/${encodeURIComponent(currentUser)}`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(userPreferences)});
+  if (!saved.ok) return showToast('Could not save settings', 'error');
+  const result = await saved.json();
+  showToast(`Settings saved${result.expired_memories_removed ? ` · removed ${result.expired_memories_removed} expired memories` : ''}`, 'success');
+  const ocr = await fetch(`${API_BASE}/diagnostics/ocr`);
+  if (ocr.ok) {
+    const status = await ocr.json();
+    alert(`Scanned PDF OCR: ${status.ready ? `ready (${status.version})` : 'not ready'}\n${status.error || status.help}`);
+  }
+  const diagnostics = await fetch(`${API_BASE}/diagnostics/${encodeURIComponent(currentUser)}`);
+  if (diagnostics.ok) {
+    const d = await diagnostics.json();
+    alert(`Providers: ${d.llm.providers.join(', ') || 'none configured'}\nSQLite: ${d.database.ready ? 'ready' : d.database.error}\nVector store: ${d.vector_store.ready ? `${d.vector_store.chunks} chunks, ${d.vector_store.sources} sources` : d.vector_store.error}\nFace profile: ${d.face_auth.registered ? 'registered' : 'not registered'}\nOCR: ${d.ocr.ready ? 'ready' : d.ocr.error}`);
+  }
+}
+
+async function exportData() {
+  const includeFiles = confirm('Include the original uploaded documents in a ZIP export? Choose Cancel for a JSON-only export.');
+  const r = await fetch(`${API_BASE}/export/${encodeURIComponent(currentUser)}?include_files=${includeFiles}`);
+  if (!r.ok) return showToast('Export failed', 'error');
+  const blob = await r.blob();
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+  a.download = includeFiles ? `${currentUser}-lifeassistant-export.zip` : `${currentUser}-lifeassistant-export.json`;
+  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+async function restoreBackup(event) {
+  const file = event.target.files[0]; event.target.value = '';
+  if (!file || !currentUser) return;
+  if (!confirm('Restore this backup? It will replace your current documents, tasks, conversations, memories, and settings.')) return;
+  const form = new FormData(); form.append('file', file);
+  const r = await fetch(`${API_BASE}/restore/${encodeURIComponent(currentUser)}`, {method:'POST', body:form});
+  if (!r.ok) { const error = await r.json(); return showToast(error.detail || 'Restore failed', 'error'); }
+  await r.json();
+  await Promise.all([loadSources(), loadTasks(), loadConversations(), loadUserSettings()]);
+  newConversation(); showToast('Backup restored', 'success');
 }
 
 </script>
