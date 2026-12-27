@@ -88,7 +88,8 @@ class Retriever:
         self.vector_store = vector_store
         self.memory_store = memory_store
 
-    def retrieve(self, query: str, top_k: int = TOP_K_RESULTS) -> Dict:
+    def retrieve(self, query: str, top_k: int = TOP_K_RESULTS,
+                 minimum_relevance: float = None) -> Dict:
         """
         Single retrieval call — returns chronologically reranked and boosted context.
         """
@@ -163,7 +164,8 @@ class Retriever:
         doc_context_parts = []
         sources_used = []
 
-        minimum_score = float(os.getenv("LIFEASSISTANT_MIN_RELEVANCE", "0.35"))
+        minimum_score = (float(os.getenv("LIFEASSISTANT_MIN_RELEVANCE", "0.35"))
+                         if minimum_relevance is None else float(minimum_relevance))
         for result in reranked_results:
             if result.get("adjusted_score", result["relevance_score"]) >= minimum_score:
                 source = result["metadata"].get("source", "unknown")
@@ -197,7 +199,7 @@ class Retriever:
             "sources": sources_used,
             "raw_results": reranked_results,
             "has_context": bool(document_context or memory_context),
-            "minimum_relevance": float(os.getenv("LIFEASSISTANT_MIN_RELEVANCE", "0.35"))
+            "minimum_relevance": minimum_score
         }
 
     def build_context_from_retrieved(self, retrieved: Dict) -> str:

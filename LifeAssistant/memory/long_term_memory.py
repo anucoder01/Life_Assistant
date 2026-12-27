@@ -24,7 +24,8 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import sqlite3
 import json
-from datetime import datetime
+import uuid
+from datetime import datetime, timedelta
 from typing import List, Dict, Optional
 from pathlib import Path
 from config import MEMORY_DB_PATH
@@ -87,6 +88,20 @@ class MemoryStore:
                     event_time TEXT DEFAULT '', details TEXT DEFAULT ''
                 )
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS user_preferences (
+                    username TEXT PRIMARY KEY, save_to_memory INTEGER NOT NULL DEFAULT 1,
+                    minimum_relevance REAL NOT NULL DEFAULT 0.35,
+                    memory_retention_days INTEGER NOT NULL DEFAULT 0,
+                    event_reminder_minutes INTEGER NOT NULL DEFAULT 15,
+                    daily_briefing_time TEXT NOT NULL DEFAULT ''
+                )
+            """)
+            preference_columns = {row[1] for row in conn.execute("PRAGMA table_info(user_preferences)")}
+            if "event_reminder_minutes" not in preference_columns:
+                conn.execute("ALTER TABLE user_preferences ADD COLUMN event_reminder_minutes INTEGER NOT NULL DEFAULT 15")
+            if "daily_briefing_time" not in preference_columns:
+                conn.execute("ALTER TABLE user_preferences ADD COLUMN daily_briefing_time TEXT NOT NULL DEFAULT ''")
             conn.commit()
 
     def save_interaction(self, username: str, query: str,
@@ -112,7 +127,45 @@ class MemoryStore:
                 session_id
             ))
             conn.commit()
-            return cursor.lastrowid
+            memory_id = cursor.lastrowid
+        self.prune_expired_memories(username)
+        return memory_id
+
+    def get_user_preferences(self, username: str) -> Dict:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("SELECT * FROM user_preferences WHERE username=?", (username,)).fetchone()
+            if row:
+                result = dict(row)
+                result["save_to_memory"] = bool(result["save_to_memory"])
+                return result
+        return {"username": username, "save_to_memory": True,
+                "minimum_relevance": float(os.getenv("LIFEASSISTANT_MIN_RELEVANCE", "0.35")),
+                "memory_retention_days": 0, "event_reminder_minutes": 15,
+                "daily_briefing_time": ""}
+
+    def update_user_preferences(self, username: str, save_to_memory: bool,
+                                minimum_relevance: float, memory_retention_days: int,
+                                event_reminder_minutes: int = 15, daily_briefing_time: str = ""):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("""INSERT INTO user_preferences(username,save_to_memory,minimum_relevance,memory_retention_days,event_reminder_minutes,daily_briefing_time)
+                VALUES(?,?,?,?,?,?) ON CONFLICT(username) DO UPDATE SET
+                save_to_memory=excluded.save_to_memory, minimum_relevance=excluded.minimum_relevance,
+                memory_retention_days=excluded.memory_retention_days,
+                event_reminder_minutes=excluded.event_reminder_minutes,daily_briefing_time=excluded.daily_briefing_time""",
+                (username, int(save_to_memory), minimum_relevance, memory_retention_days,
+                 event_reminder_minutes, daily_briefing_time))
+        return self.get_user_preferences(username)
+
+    def prune_expired_memories(self, username: str):
+        preferences = self.get_user_preferences(username)
+        days = int(preferences["memory_retention_days"])
+        if days <= 0:
+            return 0
+        cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+        with sqlite3.connect(self.db_path) as conn:
+            cur = conn.execute("DELETE FROM memories WHERE username=? AND pinned=0 AND timestamp<?", (username, cutoff))
+            return cur.rowcount
 
     def get_recent_memories(self, username: str, limit: int = 10) -> List[Dict]:
         """Get the N most recent interactions for a user."""
@@ -278,3 +331,75 @@ class MemoryStore:
     def clear_schedule_events(self, username: str):
         with sqlite3.connect(self.db_path) as conn:
             conn.execute("DELETE FROM schedule_events WHERE username=?", (username,))
+
+    def export_user_data(self, username: str) -> Dict:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            memories = [dict(r) for r in conn.execute(
+                "SELECT * FROM memories WHERE username=? ORDER BY timestamp", (username,)).fetchall()]
+            conversations = [dict(r) for r in conn.execute(
+                "SELECT * FROM conversations WHERE username=? ORDER BY updated_at", (username,)).fetchall()]
+            for conversation in conversations:
+                conversation["messages"] = [dict(r) for r in conn.execute(
+                    "SELECT timestamp,query,response FROM conversation_messages WHERE username=? AND conversation_id=? ORDER BY timestamp",
+                    (username, conversation["id"])).fetchall()]
+            tasks = [dict(r) for r in conn.execute(
+                "SELECT * FROM tasks WHERE username=? ORDER BY id", (username,)).fetchall()]
+            events = [dict(r) for r in conn.execute(
+                "SELECT source,title,event_date,event_time,details FROM schedule_events WHERE username=? ORDER BY event_date,event_time",
+                (username,)).fetchall()]
+        return {"username": username, "memories": memories, "conversations": conversations,
+                "tasks": tasks, "schedule_events": events,
+                "settings": self.get_user_preferences(username)}
+
+    def restore_user_data(self, username: str, payload: Dict):
+        id_map = {}
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("DELETE FROM memories WHERE username=?", (username,))
+            conn.execute("DELETE FROM conversations WHERE username=?", (username,))
+            conn.execute("DELETE FROM conversation_messages WHERE username=?", (username,))
+            conn.execute("DELETE FROM tasks WHERE username=?", (username,))
+            conn.execute("DELETE FROM schedule_events WHERE username=?", (username,))
+            conn.execute("DELETE FROM user_preferences WHERE username=?", (username,))
+            for item in payload.get("conversations", []):
+                if not isinstance(item, dict): continue
+                old_id = str(item.get("id", ""))
+                new_id = str(uuid.uuid4())
+                if old_id: id_map[old_id] = new_id
+                now = datetime.now().isoformat()
+                conn.execute("INSERT INTO conversations(id,username,title,created_at,updated_at) VALUES(?,?,?,?,?)",
+                    (new_id, username, str(item.get("title", "Imported conversation"))[:120],
+                     str(item.get("created_at", now)), str(item.get("updated_at", now))))
+                for message in item.get("messages", []):
+                    if isinstance(message, dict):
+                        conn.execute("INSERT INTO conversation_messages(conversation_id,username,timestamp,query,response) VALUES(?,?,?,?,?)",
+                            (new_id, username, str(message.get("timestamp", now)),
+                             str(message.get("query", "")), str(message.get("response", ""))))
+            for item in payload.get("memories", []):
+                if not isinstance(item, dict): continue
+                session_id = id_map.get(str(item.get("session_id", "")), "")
+                tags = item.get("tags", "[]")
+                if not isinstance(tags, str): tags = json.dumps(tags)
+                conn.execute("INSERT INTO memories(username,timestamp,query,response,tags,session_id,pinned) VALUES(?,?,?,?,?,?,?)",
+                    (username, str(item.get("timestamp", datetime.now().isoformat())),
+                     str(item.get("query", "")), str(item.get("response", "")), tags,
+                     session_id, int(bool(item.get("pinned", False)))))
+            for item in payload.get("tasks", []):
+                if isinstance(item, dict) and str(item.get("title", "")).strip():
+                    conn.execute("INSERT INTO tasks(username,title,due_date,priority,completed,created_at) VALUES(?,?,?,?,?,?)",
+                        (username, str(item["title"])[:500], str(item.get("due_date", "")),
+                         str(item.get("priority", "medium")), int(bool(item.get("completed", False))),
+                         str(item.get("created_at", datetime.now().isoformat()))))
+            for item in payload.get("schedule_events", []):
+                if isinstance(item, dict) and item.get("source") and item.get("event_date") and item.get("title"):
+                    conn.execute("INSERT INTO schedule_events(username,source,title,event_date,event_time,details) VALUES(?,?,?,?,?,?)",
+                        (username, str(item["source"]), str(item["title"]), str(item["event_date"]),
+                         str(item.get("event_time", "")), str(item.get("details", ""))))
+            settings = payload.get("settings", {})
+            if isinstance(settings, dict):
+                conn.execute("INSERT INTO user_preferences(username,save_to_memory,minimum_relevance,memory_retention_days,event_reminder_minutes,daily_briefing_time) VALUES(?,?,?,?,?,?)",
+                    (username, int(bool(settings.get("save_to_memory", True))),
+                     min(1.0, max(0.0, float(settings.get("minimum_relevance", 0.35)))),
+                     min(36500, max(0, int(settings.get("memory_retention_days", 0)))),
+                     min(1440, max(0, int(settings.get("event_reminder_minutes", 15)))),
+                     str(settings.get("daily_briefing_time", ""))))
